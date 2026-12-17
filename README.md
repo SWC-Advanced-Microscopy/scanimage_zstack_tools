@@ -32,19 +32,22 @@ You have a ScanImage z-stack with several frames per slice, possibly split over 
 Register and average each slice, then register the slices to one another, with:
 
 ```matlab
- zstack.zplanes2tiff(filename, 2, {'red.tiff', 'green.tiff'});
+ zstack.zplanes2tiff(filename, 2, 'path/to/anat', 'sub-001_ses-001', {'red', 'green'});
 ```
 
-Where the second input argument is the channel to use for registration, and the third gives one
-output file per saved channel, in the order ScanImage saved them.
-Each file's metadata (the acquisition settings, the inputs used and values derived during the run)
-is saved twice: in the TIFF's `Software` tag, and as a JSON file of the same name beside it
-(`red.json`, `green.json`); see `help zstack.zplanes2stack`.
-It also saves `slices.csv` beside the first output: one row per slice, with its z position, the
-shift applied to bring it into line with slice 1, the step from the previous slice, and how many of
-its frames the within-slice registration left unshifted.
-Each run is logged to `zplanes2tiff_<date>_<time>.log` beside the first output file, ending with a
-`Result:` line (SUCCESS, FAILED or ERROR).
+Where the second input argument is the channel to use for registration, the third is the folder to
+save in (which must exist), the fourth is the start of every output file's name, and the fifth
+labels each saved channel, in the order ScanImage saved them.
+
+Output names follow [NeuroBlueprint](https://neuroblueprint.neuroinformatics.dev). The call above
+saves these files in `path/to/anat`:
+
+| File | Contents |
+|---|---|
+| `sub-001_ses-001_data-zstack_channel-red.tiff` | The registered stack, one file per channel |
+| `sub-001_ses-001_data-zstack_channel-red.json` | That file's metadata: the acquisition settings, the inputs used and values derived during the run. Also saved in the TIFF's `Software` tag; see `help zstack.zplanes2stack` |
+| `sub-001_ses-001_data-slices.csv` | One row per slice: its z position, the shift applied to bring it into line with slice 1, the step from the previous slice, and how many of its frames the within-slice registration left unshifted |
+| `sub-001_ses-001_software-zplanes2tiff_datetime-<yyyymmddTHHMMSS>.log` | Log of the run, ending with a `Result:` line (SUCCESS, FAILED or ERROR) |
 
 To get the registered stack without saving it, use `zstack.zplanes2stack(filename, 2)`.
 

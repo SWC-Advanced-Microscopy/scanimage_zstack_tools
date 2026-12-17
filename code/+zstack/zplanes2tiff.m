@@ -1,7 +1,7 @@
-function [out, channels, meta, slices] = zplanes2tiff(fname, chan, outFiles, stackOpts)
+function [out, channels, meta, slices] = zplanes2tiff(fname, chan, outDir, prefix, labels, stackOpts)
 % Build a fully-registered z-stack and save one TIFF per channel.
 %
-% function [out, channels, meta, slices] = zstack.zplanes2tiff(fname, chan, outFiles, Name=Value)
+% function [out, channels, meta, slices] = zstack.zplanes2tiff(fname, chan, outDir, prefix, labels, Name=Value)
 %
 % Purpose
 % Runs zstack.zplanes2stack, then saves each channel of the result as a
@@ -9,16 +9,22 @@ function [out, channels, meta, slices] = zplanes2tiff(fname, chan, outFiles, sta
 % by zplanes2stack, plus zplanes2stack.derived.channel giving the channel
 % that file holds, is saved twice for each file: as "name = value" lines in
 % the TIFF's Software tag, and as a JSON file with the same name as the
-% TIFF (e.g. green.json next to green.tiff). The per-slice table from
-% zplanes2stack (z position, registration shifts and so on; see its help)
-% is saved once for the stack, as slices.csv beside the first output file.
+% TIFF. The per-slice table from zplanes2stack (z position, registration
+% shifts and so on; see its help) is saved once for the stack.
 %
-% The output file names are checked before registration starts, so a
-% mistake there doesn't waste a long run.
+% Output files are named as key-value pairs, following NeuroBlueprint
+% (https://neuroblueprint.neuroinformatics.dev). All are saved in outDir,
+% and each name is prefix followed by:
+%   _data-zstack_channel-<label>.tiff    the stack, one file per channel
+%   _data-zstack_channel-<label>.json    its metadata
+%   _data-slices.csv                     the per-slice table
+%   _software-zplanes2tiff_datetime-<yyyymmddTHHMMSS>.log    the run log
 %
-% Each run is logged: everything printed to the command window goes to
-% zplanes2tiff_<date>_<time>.log in the folder of the first output file.
-% The log begins with the start time, machine and MATLAB version, this
+% The output names are checked before registration starts, so a mistake
+% there doesn't waste a long run.
+%
+% Each run is logged: everything printed to the command window goes to the
+% run log. It begins with the start time, machine and MATLAB version, this
 % toolbox's git commit (flagging uncommitted changes) and the inputs. It
 % ends with one line giving the result: SUCCESS (listing every file saved),
 % FAILED (nothing saved; the reason is printed above it) or ERROR (followed
@@ -28,10 +34,15 @@ function [out, channels, meta, slices] = zplanes2tiff(fname, chan, outFiles, sta
 % Inputs
 % fname - relative or absolute path to a ScanImage TIFF stack on disk.
 % chan - the channel used to calculate the registration.
-% outFiles - output file names, as a cell array or string array, one per
-%            saved channel, in the order ScanImage saved them (its
-%            channelSave setting). Neither these files, their JSON files
-%            nor slices.csv may already exist.
+% outDir - folder to save every output in. Relative or absolute path; must
+%          already exist.
+% prefix - start of every output file's name. For NeuroBlueprint names, give
+%          the subject and session, e.g. 'sub-001_ses-001'. Letters, digits,
+%          hyphens and underscores only. The TIFFs, JSON files and slice
+%          table must not already exist.
+% labels - a label for each saved channel, e.g. {'red', 'green'}, as a cell
+%          array or string array, in the order ScanImage saved them (its
+%          channelSave setting). Letters and digits only.
 %
 % Optional name-value arguments
 % freq_cutoff, refine, sigma, needsBidiCorrection - passed on to
@@ -43,12 +54,16 @@ function [out, channels, meta, slices] = zplanes2tiff(fname, chan, outFiles, sta
 %
 % Examples
 %
-% - Register on channel 2 and save channels 1 and 2 as red and green
-% >> zstack.zplanes2tiff('file_00001.tif', 2, {'red.tiff', 'green.tiff'}, 'sigma', 2, 'refine', true);
+% - Register on channel 2 and save channels 1 and 2 as red and green, in
+%   sub-001_ses-001_data-zstack_channel-red.tiff and so on
+% >> zstack.zplanes2tiff('file_00001.tif', 2, 'path/to/anat', 'sub-001_ses-001', {'red', 'green'}, ...
+%        'sigma', 2, 'refine', true);
 arguments
     fname {mustBeFile}
     chan % validated by zplanes2stack
-    outFiles {mustBeA(outFiles, ["cell", "string"]), mustBeText}
+    outDir {mustBeTextScalar}
+    prefix {mustBeTextScalar}
+    labels {mustBeA(labels, ["cell", "string"]), mustBeText, mustBeNonempty}
     % zplanes2stack's options, passed on unchanged. No defaults here, so only
     % those given are passed on, and zplanes2stack's own defaults and checks
     % apply. A new zplanes2stack option must also be listed here.
@@ -62,33 +77,45 @@ out = []; % in case of an error
 channels = [];
 meta = struct();
 slices = table();
-outFiles = reshape(cellstr(outFiles), 1, []); % a row of char vectors, however they were given
+outDir = char(outDir);
+prefix = char(prefix);
+labels = reshape(cellstr(labels), 1, []); % a row of char vectors, however they were given
 
-% Each TIFF's JSON file has the same name, with the extension .json
-jsonFiles = cell(size(outFiles));
-for k = 1:length(outFiles)
-    [folder, name] = fileparts(outFiles{k});
-    jsonFiles{k} = fullfile(folder, [name '.json']);
-end
-sliceFile = fullfile(fileparts(outFiles{1}), 'slices.csv');
 stackArgs = namedargs2cell(stackOpts); % e.g. {'sigma', 2}
 
-% Refuse output folders that don't exist before anything else. The log goes
-% in the first one, and a missing folder would otherwise only fail at the
-% save, after registration.
-outFolders = unique(cellfun(@fileparts, outFiles(:), 'UniformOutput', false));
-outFolders = outFolders(~cellfun(@isempty, outFolders));
-missingFolders = outFolders(~cellfun(@isfolder, outFolders));
-if ~isempty(missingFolders)
-    fprintf('Output folder does not exist: %s\n', missingFolders{:})
+% Warn about a missing folder before starting registration
+if ~isfolder(outDir)
+    fprintf('Output folder does not exist: "%s"\n', outDir)
     return
 end
 
-% Log everything printed during the run to a timestamped file beside the
-% first output. The diary is global, so pause any diary already running and
-% resume it when this function exits, even after an error.
-logFile = fullfile(fileparts(outFiles{1}), ...
-    ['zplanes2tiff_' char(datetime('now', 'Format', 'yyyy-MM-dd_HHmmss')) '.log']);
+% Names are alphanumeric key-value pairs, e.g. sub-001_channel-red: "-" joins
+% a key to its value and "_" separates pairs. The prefix holds whole pairs,
+% so may contain both hyphens and underscores. A label is a single value for
+% the `channel` key, so is strictly alphanumeric.
+if isempty(regexp(prefix, '^[A-Za-z0-9_-]+$', 'once'))
+    fprintf('The prefix may only contain letters, digits, hyphens and underscores: "%s"\n', prefix)
+    return
+end
+badLabels = labels(cellfun(@isempty, regexp(labels, '^[A-Za-z0-9]+$', 'once')));
+if ~isempty(badLabels)
+    fprintf('Channel labels may only contain letters and digits: "%s"\n', badLabels{:})
+    return
+end
+if length(unique(lower(labels))) < length(labels) % some file systems ignore case
+    fprintf('Channel labels must all be different: %s\n', strjoin(labels, ', '))
+    return
+end
+
+outFiles = fullfile(outDir, strcat(prefix, '_data-zstack_channel-', labels, '.tiff'));
+jsonFiles = fullfile(outDir, strcat(prefix, '_data-zstack_channel-', labels, '.json'));
+sliceFile = fullfile(outDir, [prefix '_data-slices.csv']);
+logFile = fullfile(outDir, [prefix '_software-zplanes2tiff_datetime-' ...
+    char(datetime('now', 'Format', 'yyyyMMdd''T''HHmmss')) '.log']);
+
+% Log everything printed during the run. The diary is global, so pause any
+% diary already running and resume it when this function exits, even after
+% an error.
 previousState = get(0, 'Diary');
 previousFile = get(0, 'DiaryFile');
 cleanupObj = onCleanup(@() resumeDiary(previousState, previousFile));
@@ -157,7 +184,7 @@ slices = table();
 metadata = zstack.io.read_SI_TIFF_header(fname);
 nChannels = length(metadata.channelSave);
 if length(outFiles) ~= nChannels
-    fprintf('%d output files given, but the stack has %d saved channels\n', ...
+    fprintf('%d channel labels given, but the stack has %d saved channels\n', ...
         length(outFiles), nChannels)
     return
 end

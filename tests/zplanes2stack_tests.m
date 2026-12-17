@@ -164,7 +164,7 @@ classdef zplanes2stack_tests < matlab.unittest.TestCase
 
         function txt = readLog(obj, folder)
             % Text of the single zplanes2tiff log in folder
-            d = dir(fullfile(folder, 'zplanes2tiff_*.log'));
+            d = dir(fullfile(folder, '*_software-zplanes2tiff_datetime-*.log'));
             obj.assertNumElements(d, 1, sprintf('Expected one zplanes2tiff log in %s', folder))
             txt = fileread(fullfile(folder, d.name));
         end
@@ -219,12 +219,12 @@ classdef zplanes2stack_tests < matlab.unittest.TestCase
         function jsonMatchesSoftwareTag(obj)
             folder = obj.newFolder('json');
             [~, ~, meta] = zstack.zplanes2tiff(fullfile(obj.fixtureDir, 'stack.tif'), 1, ...
-                {fullfile(folder, 'a.tiff'), fullfile(folder, 'b.tiff')});
+                folder, 'sub-001_ses-001', {'a', 'b'});
             meta.zplanes2stack.derived.channel = 1; % what a.tiff should hold
 
-            obj.assertTrue(isfile(fullfile(folder, 'a.json')), 'No JSON file was written')
-            json = jsondecode(fileread(fullfile(folder, 'a.json')));
-            software = imfinfo(fullfile(folder, 'a.tiff')).Software;
+            obj.assertTrue(isfile(fullfile(folder, 'sub-001_ses-001_data-zstack_channel-a.json')), 'No JSON file was written')
+            json = jsondecode(fileread(fullfile(folder, 'sub-001_ses-001_data-zstack_channel-a.json')));
+            software = imfinfo(fullfile(folder, 'sub-001_ses-001_data-zstack_channel-a.tiff')).Software;
 
             [names, values] = zplanes2stack_tests.leaves(meta, '');
             for ii = 1:length(names)
@@ -240,38 +240,71 @@ classdef zplanes2stack_tests < matlab.unittest.TestCase
             end
 
             % The second file holds channel 2, in both its JSON and Software tag
-            jsonB = jsondecode(fileread(fullfile(folder, 'b.json')));
+            jsonB = jsondecode(fileread(fullfile(folder, 'sub-001_ses-001_data-zstack_channel-b.json')));
             obj.verifyEqual(jsonB.zplanes2stack.derived.channel, 2, 'b.json does not say channel 2')
-            infoB = imfinfo(fullfile(folder, 'b.tiff')); % one entry per page
+            infoB = imfinfo(fullfile(folder, 'sub-001_ses-001_data-zstack_channel-b.tiff')); % one entry per page
             obj.verifyTrue(contains(infoB(1).Software, 'zplanes2stack.derived.channel = 2'), ...
                 'b.tiff''s Software tag does not say channel 2')
         end
 
-        function sidecarsGoNextToTheirTiffs(obj)
-            % Each JSON goes next to its TIFF; the slice table (default name)
-            % goes next to the first output
-            folder = obj.newFolder('sidecarPaths');
-            mkdir(fullfile(folder, 'sub'));
+        function outputsAreNamedFromPrefixAndLabels(obj)
+            % The complete list of files a run writes. Given as strings, which
+            % should work as well as the char vectors used elsewhere
+            folder = obj.newFolder('names');
             zstack.zplanes2tiff(fullfile(obj.fixtureDir, 'stack.tif'), 1, ...
-                {fullfile(folder, 'sub', 'a.tiff'), fullfile(folder, 'b')});
-            obj.verifyTrue(isfile(fullfile(folder, 'sub', 'a.json')), 'a.json is not next to sub/a.tiff')
-            obj.verifyTrue(isfile(fullfile(folder, 'b.json')), 'b.json is not next to b (no extension)')
-            obj.verifyTrue(isfile(fullfile(folder, 'sub', 'slices.csv')), ...
-                'The slice table is not slices.csv beside the first output')
+                string(folder), "sub-001_ses-001", ["red", "green"]);
+
+            d = dir(folder);
+            names = {d(~[d.isdir]).name};
+            isLog = endsWith(names, '.log');
+            obj.verifyEqual(sort(names(~isLog)), sort({ ...
+                'sub-001_ses-001_data-zstack_channel-red.tiff', ...
+                'sub-001_ses-001_data-zstack_channel-red.json', ...
+                'sub-001_ses-001_data-zstack_channel-green.tiff', ...
+                'sub-001_ses-001_data-zstack_channel-green.json', ...
+                'sub-001_ses-001_data-slices.csv'}))
+            obj.assertEqual(nnz(isLog), 1, 'Expected one log')
+            obj.verifyMatches(names{isLog}, ...
+                '^sub-001_ses-001_software-zplanes2tiff_datetime-\d{8}T\d{6}\.log$')
+        end
+
+        function badPrefixOrLabelsAreRefused(obj)
+            % Refused before anything is written, including the log
+            good = 'sub-001_ses-001';
+            cases = { ... % prefix, labels, expected message
+                '',          {'a', 'b'}, 'prefix may only contain'; ...
+                'sub/ses-1', {'a', 'b'}, 'prefix may only contain'; ... % a folder belongs in outDir
+                'sub-1.tif', {'a', 'b'}, 'prefix may only contain'; ...
+                good, {'a', 'b.tiff'},  'letters and digits'; ...
+                good, {'a', 'far-red'}, 'letters and digits'; ...
+                good, {'a', ''},        'letters and digits'; ...
+                good, {'a', 'A'},       'all be different'};
+            for ii = 1:size(cases, 1)
+                folder = obj.newFolder(sprintf('badNames%d', ii));
+                prefix = cases{ii,1};
+                labels = cases{ii,2};
+                [printed, out] = evalc(['zstack.zplanes2tiff(fullfile(obj.fixtureDir, ''stack.tif''), 1, ' ...
+                    'folder, prefix, labels)']);
+                obj.verifyEmpty(out, sprintf('Bad names went ahead (case %d)', ii))
+                obj.verifyTrue(contains(printed, cases{ii,3}), ...
+                    sprintf('The reason was not printed (case %d): %s', ii, printed))
+                d = dir(folder);
+                obj.verifyTrue(all([d.isdir]), sprintf('A refused run wrote a file (case %d)', ii))
+            end
         end
 
         function existingSidecarIsRefusedBeforeRunning(obj)
             % An existing JSON file or slice table stops the run before anything
             % is saved (an existing TIFF is covered by logRecordsFailedRun)
-            for existing = {'a.json', 'slices.csv'}
+            for existing = {'data-zstack_channel-a.json', 'data-slices.csv'}
                 folder = obj.newFolder(['exists_' strrep(existing{1}, '.', '_')]);
-                fclose(fopen(fullfile(folder, existing{1}), 'w'));
+                fclose(fopen(fullfile(folder, ['sub-001_ses-001_' existing{1}]), 'w'));
                 [printed, out] = evalc(['zstack.zplanes2tiff(fullfile(obj.fixtureDir, ''stack.tif''), 1, ' ...
-                    '{fullfile(folder, ''a.tiff''), fullfile(folder, ''b.tiff'')})']);
+                    'folder, ''sub-001_ses-001'', {''a'', ''b''})']);
                 obj.verifyEmpty(out, sprintf('A run whose %s already exists went ahead', existing{1}))
                 obj.verifyTrue(contains(printed, 'already exists') && contains(printed, existing{1}), ...
                     sprintf('The existing %s was not named', existing{1}))
-                obj.verifyFalse(isfile(fullfile(folder, 'a.tiff')), 'A refused run saved output')
+                obj.verifyFalse(isfile(fullfile(folder, 'sub-001_ses-001_data-zstack_channel-a.tiff')), 'A refused run saved output')
             end
         end
 
@@ -280,14 +313,15 @@ classdef zplanes2stack_tests < matlab.unittest.TestCase
             % output file, so it mustn't stop the save (it once did, after
             % registration had run)
             onPath = obj.newFolder('onPath');
-            fclose(fopen(fullfile(onPath, 'a.tiff'), 'w'));
+            fclose(fopen(fullfile(onPath, 'sub-001_ses-001_data-zstack_channel-a.tiff'), 'w'));
             obj.applyFixture(matlab.unittest.fixtures.PathFixture(onPath));
             runHere = obj.newFolder('runHere');
             obj.applyFixture(matlab.unittest.fixtures.CurrentFolderFixture(runHere));
 
-            zstack.zplanes2tiff(fullfile(obj.fixtureDir, 'stack.tif'), 1, {'a.tiff', 'b.tiff'});
-            obj.verifyTrue(isfile(fullfile(runHere, 'a.tiff')) && isfile(fullfile(runHere, 'b.tiff')), ...
-                'The outputs were not saved in the current folder')
+            zstack.zplanes2tiff(fullfile(obj.fixtureDir, 'stack.tif'), 1, '.', 'sub-001_ses-001', {'a', 'b'});
+            obj.verifyTrue(isfile(fullfile(runHere, 'sub-001_ses-001_data-zstack_channel-a.tiff')) && ...
+                isfile(fullfile(runHere, 'sub-001_ses-001_data-zstack_channel-b.tiff')), ...
+                'The outputs were not saved in the folder given as a relative path')
         end
 
 
@@ -363,9 +397,9 @@ classdef zplanes2stack_tests < matlab.unittest.TestCase
         function sliceTableIsWrittenAsCsv(obj)
             folder = obj.newFolder('sliceCsv');
             zstack.zplanes2tiff(fullfile(obj.fixtureDir, 'stack.tif'), 1, ...
-                {fullfile(folder, 'a.tiff'), fullfile(folder, 'b.tiff')});
-            obj.assertTrue(isfile(fullfile(folder, 'slices.csv')), 'No slices.csv was written')
-            written = readtable(fullfile(folder, 'slices.csv'));
+                folder, 'sub-001_ses-001', {'a', 'b'});
+            obj.assertTrue(isfile(fullfile(folder, 'sub-001_ses-001_data-slices.csv')), 'No slice table was written')
+            written = readtable(fullfile(folder, 'sub-001_ses-001_data-slices.csv'));
             obj.verifyEqual(height(written), 3)
             obj.verifyEqual(written.Properties.VariableNames, obj.runs.stack.slices.Properties.VariableNames)
         end
@@ -376,7 +410,7 @@ classdef zplanes2stack_tests < matlab.unittest.TestCase
         function logRecordsSuccessfulRun(obj)
             folder = obj.newFolder('logSuccess');
             zstack.zplanes2tiff(fullfile(obj.fixtureDir, 'stack.tif'), 1, ...
-                {fullfile(folder, 'a.tiff'), fullfile(folder, 'b.tiff')});
+                folder, 'sub-001_ses-001', {'a', 'b'});
             txt = obj.readLog(folder);
             expected = {'zplanes2tiff started', 'Registering slice 3 of 3', 'Result: SUCCESS'};
             for ii = 1:length(expected)
@@ -388,7 +422,7 @@ classdef zplanes2stack_tests < matlab.unittest.TestCase
             lines = splitlines(txt);
             resultLine = lines(startsWith(lines, 'Result:'));
             obj.assertNotEmpty(resultLine, 'The log has no Result line')
-            for f = {'a.tiff', 'b.tiff', 'a.json', 'b.json', 'slices.csv'}
+            for f = {'channel-a.tiff', 'channel-b.tiff', 'channel-a.json', 'channel-b.json', 'data-slices.csv'}
                 obj.verifyTrue(contains(resultLine{1}, f{1}), ...
                     sprintf('The Result line does not list %s', f{1}))
             end
@@ -396,13 +430,13 @@ classdef zplanes2stack_tests < matlab.unittest.TestCase
 
         function logRecordsFailedRun(obj)
             folder = obj.newFolder('logFailed');
-            fclose(fopen(fullfile(folder, 'a.tiff'), 'w')); % an output that already exists
+            fclose(fopen(fullfile(folder, 'sub-001_ses-001_data-zstack_channel-a.tiff'), 'w')); % an output that already exists
             zstack.zplanes2tiff(fullfile(obj.fixtureDir, 'stack.tif'), 1, ...
-                {fullfile(folder, 'a.tiff'), fullfile(folder, 'b.tiff')});
+                folder, 'sub-001_ses-001', {'a', 'b'});
             txt = obj.readLog(folder);
             obj.verifyTrue(contains(txt, 'already exists') && contains(txt, 'Result: FAILED'), ...
                 'The log does not record the refused run as a failure, with its reason')
-            obj.verifyFalse(isfile(fullfile(folder, 'b.tiff')), 'A refused run saved output')
+            obj.verifyFalse(isfile(fullfile(folder, 'sub-001_ses-001_data-zstack_channel-b.tiff')), 'A refused run saved output')
         end
 
         function logRecordsError(obj)
@@ -417,7 +451,7 @@ classdef zplanes2stack_tests < matlab.unittest.TestCase
 
             errored = false;
             try
-                zstack.zplanes2tiff(badFile, 1, {fullfile(folder, 'a.tiff')});
+                zstack.zplanes2tiff(badFile, 1, folder, 'sub-001_ses-001', {'a'});
             catch
                 errored = true;
             end
@@ -433,7 +467,7 @@ classdef zplanes2stack_tests < matlab.unittest.TestCase
         function missingOutputFolderIsRefused(obj)
             noFolder = fullfile(obj.fixtureDir, 'noSuchFolder');
             [printed, out] = evalc(['zstack.zplanes2tiff(fullfile(obj.fixtureDir, ''stack.tif''), 1, ' ...
-                '{fullfile(noFolder, ''a.tiff''), fullfile(noFolder, ''b.tiff'')})']);
+                'noFolder, ''sub-001_ses-001'', {''a'', ''b''})']);
             obj.verifyEmpty(out, 'A run with a missing output folder went ahead')
             obj.verifyTrue(contains(printed, 'does not exist') && contains(printed, 'noSuchFolder'), ...
                 'The missing folder was not named')
